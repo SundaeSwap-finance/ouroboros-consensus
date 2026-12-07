@@ -680,6 +680,14 @@ instance ShelleyCompatible proto era => BlockSupportsLeios (ShelleyBlock proto e
       Nothing -> Left $ DecoderErrorCustom "EndorserBlock" "an era without Leios"
       Just dict -> inlineEraEndorserBlockTxs dict serialised blk
 
+  -- Only an era with a 'LeiosEraDict' has endorser blocks. A block that
+  -- certifies nothing comes back as it is, with no changes.
+  applyInlinedEndorserBlockTxs evs cfg readTables blk st =
+    case (blockLeiosCert blk, getLeiosEraDict (Proxy @era)) of
+      (Nothing, _) -> pure $ Right (pureLedgerResult (st `withLedgerTables` emptyLedgerTables), blk)
+      (Just _, Nothing) -> pure $ Left NotSupportedApplyEndorserBlock
+      (Just _, Just dict) -> Right <$> applyEraInlinedEndorserBlockTxs dict evs cfg readTables blk st
+
 -- | 'inlineEndorserBlockTxs' in an era with endorser blocks.
 inlineEraEndorserBlockTxs ::
   forall proto era.
@@ -727,9 +735,7 @@ applyEraEndorserBlock ::
 applyEraEndorserBlock dict@LeiosEraDict evs cfg readTables serialised st =
   case goDecode serialised of
     Left err -> pure . Left $ UndecodableEndorserBlock err
-    Right eb -> do
-      values <- readTables $ keys eb
-      pure . Right $ apply eb values
+    Right eb -> Right <$> applyEraDecodedEndorserBlock dict applyLedger readTables eb st
  where
   goDecode (MkSerialisedEndorserBlock (Serialised ebBytes) txsBytes) = do
     references <- decodeFullAnnotator (Core.eraProtVerLow @era) "EndorserBlock" decCBOR ebBytes
@@ -738,26 +744,6 @@ applyEraEndorserBlock dict@LeiosEraDict evs cfg readTables serialised st =
       mkBasicEndorserBlock
         & referencesEndorserBlockL .~ references
         & transactionsEndorserBlockL .~ EbTransactions (StrictSeq.fromList txs)
-
-  -- Like 'Core.neededTxInsForBlock': only the inputs the endorser block does
-  -- not produce itself.
-  keys eb =
-    LedgerTables . KeysMK . coerceSet $
-      Set.filter (\(SL.TxIn txId _) -> txId `Set.notMember` ownTxIds) allTxIns
-   where
-    txs = unEbTransactions (eb ^. transactionsEndorserBlockL)
-    allTxIns = foldMap (^. Core.bodyTxL . Core.allInputsTxBodyF) txs
-    ownTxIds = foldMap (Set.singleton . Core.txIdTx) txs
-
-  apply eb values =
-    let before = st `withLedgerTables` values
-        stowed = stowLedgerTables before
-        (newEpochState, events) = applyLedger (shelleyLedgerState stowed) eb
-        after = stowed{shelleyLedgerState = newEpochState}
-     in LedgerResult
-          { lrEvents = map ShelleyLedgerEventEB events
-          , lrResult = trackingToDiffs $ calculateDifference before $ unstowLedgerTables after
-          }
 
   -- Without events, call the ledger's 'applyEndorserBlockNoValidation'.
   -- That function throws its events away, so with events, do the same work
@@ -772,13 +758,7 @@ applyEraEndorserBlock dict@LeiosEraDict evs cfg readTables serialised st =
       , []
       )
     ComputeLedgerEvents ->
-      let (nes', _failures, events) =
-            Dijkstra.applyEndorserBlock @(LeiosLedger.Header StandardCrypto)
-              STS.EPReturn
-              STS.ValidateNone
-              (shelleyLedgerGlobals cfg)
-              nes
-              eb
+      let (nes', events) = applyEbTxsUnchecked dict evs (shelleyLedgerGlobals cfg) nes eb
        in case invalidReferences nes eb of
             Nothing -> (nes', events)
             Just failures -> Exception.throw $ InvalidEndorserBlockReferences failures callStack
@@ -799,6 +779,105 @@ applyEraEndorserBlock dict@LeiosEraDict evs cfg readTables serialised st =
                 (nes ^. SL.nesEsL . SL.curPParamsEpochStateL)
                 announcement
                 refs
+
+-- | 'applyInlinedEndorserBlockTxs' in an era with endorser blocks, for a block
+-- that certifies one.
+--
+-- The endorser block is built from the transactions in the block's body, with
+-- no references: without validation, the @EB@ rule uses the references only to
+-- check them against the announcement, and node-to-client skips that check.
+applyEraInlinedEndorserBlockTxs ::
+  forall m proto era.
+  (Monad m, ShelleyCompatible proto era) =>
+  LeiosEraDict era ->
+  ComputeLedgerEvents ->
+  LedgerConfig (ShelleyBlock proto era) ->
+  ReadLedgerTables m (ShelleyBlock proto era) ->
+  ShelleyBlock proto era ->
+  LedgerState (ShelleyBlock proto era) EmptyMK ->
+  m
+    ( LedgerResult (ShelleyBlock proto era) (LedgerState (ShelleyBlock proto era) DiffMK)
+    , ShelleyBlock proto era
+    )
+applyEraInlinedEndorserBlockTxs dict@LeiosEraDict evs cfg readTables blk st =
+  (,bare) <$> applyEraDecodedEndorserBlock dict applyLedger readTables eb st
+ where
+  SL.Block hdr body = shelleyBlockRaw blk
+
+  eb =
+    mkBasicEndorserBlock
+      & transactionsEndorserBlockL .~ EbTransactions (body ^. Core.txSeqBlockBodyL)
+
+  -- The block as it is on chain: a block that certifies has no transactions.
+  bare = blk{shelleyBlockRaw = SL.Block hdr (body & Core.txSeqBlockBodyL .~ StrictSeq.empty)}
+
+  applyLedger = applyEbTxsUnchecked dict evs (shelleyLedgerGlobals cfg)
+
+-- | Apply an endorser block's transactions without validating them, and
+-- without checking its references. The node checks the references after this;
+-- node-to-client clients don't.
+applyEbTxsUnchecked ::
+  LeiosEraDict era ->
+  ComputeLedgerEvents ->
+  SL.Globals ->
+  SL.NewEpochState era ->
+  EndorserBlock era ->
+  (SL.NewEpochState era, [STS.Event (Core.EraRule "EB" era)])
+applyEbTxsUnchecked LeiosEraDict evs globals nes eb = case evs of
+  OmitLedgerEvents ->
+    let (nes', _failures, _events) =
+          Dijkstra.applyEndorserBlock @(LeiosLedger.Header StandardCrypto)
+            STS.EPDiscard
+            STS.ValidateNone
+            globals
+            nes
+            eb
+     in (nes', [])
+  ComputeLedgerEvents ->
+    let (nes', _failures, events) =
+          Dijkstra.applyEndorserBlock @(LeiosLedger.Header StandardCrypto)
+            STS.EPReturn
+            STS.ValidateNone
+            globals
+            nes
+            eb
+     in (nes', events)
+
+-- | Apply a decoded endorser block with the given ledger function, reading the
+-- values its transactions need.
+applyEraDecodedEndorserBlock ::
+  forall m proto era.
+  (Monad m, ShelleyCompatible proto era) =>
+  LeiosEraDict era ->
+  ( SL.NewEpochState era ->
+    EndorserBlock era ->
+    (SL.NewEpochState era, [STS.Event (Core.EraRule "EB" era)])
+  ) ->
+  ReadLedgerTables m (ShelleyBlock proto era) ->
+  EndorserBlock era ->
+  LedgerState (ShelleyBlock proto era) EmptyMK ->
+  m (LedgerResult (ShelleyBlock proto era) (LedgerState (ShelleyBlock proto era) DiffMK))
+applyEraDecodedEndorserBlock LeiosEraDict applyLedger readTables eb st = do
+  values <- readTables keys
+  let before = st `withLedgerTables` values
+      stowed = stowLedgerTables before
+      (newEpochState, events) = applyLedger (shelleyLedgerState stowed) eb
+      after = stowed{shelleyLedgerState = newEpochState}
+  pure
+    LedgerResult
+      { lrEvents = map ShelleyLedgerEventEB events
+      , lrResult = trackingToDiffs $ calculateDifference before $ unstowLedgerTables after
+      }
+ where
+  -- Like 'Core.neededTxInsForBlock': only the inputs the endorser block does
+  -- not produce itself.
+  keys =
+    LedgerTables . KeysMK . coerceSet $
+      Set.filter (\(SL.TxIn txId _) -> txId `Set.notMember` ownTxIds) allTxIns
+   where
+    txs = unEbTransactions (eb ^. transactionsEndorserBlockL)
+    allTxIns = foldMap (^. Core.bodyTxL . Core.allInputsTxBodyF) txs
+    ownTxIds = foldMap (Set.singleton . Core.txIdTx) txs
 
 data ShelleyReapplyException
   = forall era.
