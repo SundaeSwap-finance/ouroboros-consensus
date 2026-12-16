@@ -2014,6 +2014,7 @@ test-suite shelley-test
     Test.Consensus.Shelley.GenBlockTx
     Test.Consensus.Shelley.Golden
     Test.Consensus.Shelley.Integrity
+    Test.Consensus.Shelley.Leios
     Test.Consensus.Shelley.LedgerTables
     Test.Consensus.Shelley.LocalTxMonitorTx
     Test.Consensus.Shelley.Serialisation
@@ -2048,6 +2049,7 @@ test-suite shelley-test
     microlens,
     nothunks,
     ouroboros-consensus:{cardano, ouroboros-consensus, protocol, unstable-consensus-testlib, unstable-diffusion-testlib},
+    ouroboros-network:api,
     QuickCheck,
     sop-core,
     strict-sop-core,
@@ -2123,7 +2125,6 @@ test-suite cardano-test
     Test.Consensus.Cardano.LeiosCertifiable
     Test.Consensus.Cardano.LeiosFetch
     Test.Consensus.Cardano.LeiosNotify
-    Test.Consensus.Cardano.MiniProtocol.ChainSync.Server
     Test.Consensus.Cardano.MiniProtocol.LocalTxSubmission.ByteStringTxParser
     Test.Consensus.Cardano.MiniProtocol.LocalTxSubmission.Server
     Test.Consensus.Cardano.Serialisation
