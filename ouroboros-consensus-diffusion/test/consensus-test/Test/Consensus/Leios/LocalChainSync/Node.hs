@@ -8,6 +8,7 @@
 module Test.Consensus.Leios.LocalChainSync.Node (tests) where
 
 import Cardano.Crypto.Hash (Hash (UnsafeHash))
+import qualified Codec.CBOR.Write as CBOR
 import Codec.Serialise (deserialise)
 import Control.Concurrent.Class.MonadSTM
   ( TQueue
@@ -16,6 +17,7 @@ import Control.Concurrent.Class.MonadSTM
   , readTQueue
   , writeTQueue
   )
+import Control.Exception (throwIO, try)
 import Control.Monad (foldM, forM_, unless, void)
 import Control.Monad.Class.MonadAsync (async, cancel)
 import Control.Monad.Class.MonadTimer.SI (threadDelay, timeout)
@@ -23,8 +25,11 @@ import Control.Monad.IOSim (IOSim, runSimOrThrow)
 import Control.Tracer (nullTracer)
 import Data.Bits (shiftR)
 import qualified Data.ByteString as BS
+import qualified Data.ByteString.Char8 as BS8
+import qualified Data.ByteString.Lazy as BL
 import qualified Data.ByteString.Short as SBS
 import Data.Function ((&))
+import Data.List (find)
 import qualified Data.List.NonEmpty as NE
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
@@ -39,11 +44,18 @@ import Ouroboros.Consensus.Block
   , blockLeiosCert
   , blockPoint
   , blockPrevHash
+  , blockRealPoint
   , blockSlot
   , castPoint
+  , getHeader
   , pointHash
   )
 import Ouroboros.Consensus.Leios.Types
+import Ouroboros.Consensus.MiniProtocol.ChainSync.Server
+  ( CertRbWithoutEbTxsReason (..)
+  , ExnCertRbWithoutEbTxs (..)
+  , inlineCertifiedEbTxs
+  )
 import qualified Ouroboros.Consensus.Network.NodeToClient as NTC
 import qualified Ouroboros.Consensus.Storage.ChainDB.API as ChainDB
 import Ouroboros.Consensus.Storage.LeiosDB (newLeiosDBInMemory)
@@ -53,6 +65,7 @@ import Ouroboros.Consensus.Storage.LeiosDB.API
   , Promise (..)
   , withWriter
   )
+import Ouroboros.Consensus.Storage.Serialisation (EncodeDisk (..))
 import qualified Ouroboros.Network.AnchoredFragment as AF
 import Ouroboros.Network.Block (Tip)
 import Ouroboros.Network.Channel (createConnectedChannels)
@@ -69,6 +82,7 @@ import Test.Consensus.Leios.Committee (certOf)
 import Test.Consensus.Leios.NodeUnderTest
 import Test.Consensus.Leios.TestBlock
 import Test.Tasty
+import Test.Tasty.HUnit
 import Test.Tasty.QuickCheck
 
 tests :: TestTree
@@ -78,6 +92,7 @@ tests =
     [ testProperty
         "a client follows the node's chain, getting each CertRB with its endorser block's transactions"
         prop_followsTheNodesChain
+    , tests_inlineCertifiedEbTxs
     ]
 
 {-------------------------------------------------------------------------------
@@ -470,3 +485,94 @@ runScenario scenario@Scenario{scSteps} =
     GenesisHash -> []
     BlockHash h ->
       maybe [] snd $ Map.lookup h (scAnnounced scenario) >>= (`Map.lookup` scEbs scenario)
+
+{-------------------------------------------------------------------------------
+  Preparing one block
+-------------------------------------------------------------------------------}
+
+tests_inlineCertifiedEbTxs :: TestTree
+tests_inlineCertifiedEbTxs =
+  testGroup
+    "inlineCertifiedEbTxs"
+    [ testCase "a block without a certificate is sent as stored, without decoding it" $ do
+        got <-
+          inlineCertifiedEbTxs
+            LeiosTestBlockConfig
+            LeiosTestCodecConfig
+            (\_ -> throwIO $ userError "a header was looked up")
+            noResolver
+            (blockPoint announcer)
+            (getHeader plain)
+            notBytes
+        got @?= notBytes
+    , testCase "a CertRB is sent with the endorser block's transactions" $ do
+        got <- send (resolveTo storedEb) (blockPoint announcer) (encode certRb)
+        got @?= encode certRb{ltbTxs = [tx]}
+    , testCase "a CertRB first in the chain throws NoAnnouncement" $
+        expectReason (== NoAnnouncement) $
+          send noResolver GenesisPoint (encode certRb)
+    , testCase "a CertRB after a block that announced nothing throws NoAnnouncement" $
+        expectReason (== NoAnnouncement) $
+          send noResolver (blockPoint plain) (encode certRb)
+    , testCase "a CertRB after a block whose header is not found throws NoAnnouncement" $
+        expectReason (== NoAnnouncement) $
+          send noResolver (blockPoint unknownAnnouncer) (encode certRb)
+    , testCase "a CertRB whose endorser block is not stored throws EbNotFound" $
+        expectReason (== EbNotFound announcement) $
+          send (\_ -> pure Nothing) (blockPoint announcer) (encode certRb)
+    , testCase "a CertRB that does not decode throws Undecodable" $
+        expectReason (\case Undecodable{} -> True; _ -> False) $
+          send noResolver (blockPoint announcer) notBytes
+    ]
+ where
+  -- What 'inlineCertifiedEbTxs' sends for 'certRb', stored as these bytes,
+  -- after the block at the given point. Only the headers of 'announcer' and
+  -- 'plain' are found.
+  send resolveEb prev =
+    inlineCertifiedEbTxs
+      LeiosTestBlockConfig
+      LeiosTestCodecConfig
+      (\rpt -> pure $ getHeader <$> find ((== rpt) . blockRealPoint) [announcer, plain])
+      resolveEb
+      prev
+      (getHeader certRb)
+
+  -- A block that announces an endorser block, at 'announcement'.
+  announcer = setAnnouncement (pointEbHash announcement) (encodeEndorserBlockSize eb) (firstLeiosBlock 1)
+  -- A block that announces nothing.
+  plain = firstLeiosBlock 2
+  -- A block that announces an endorser block, but whose header is never found.
+  unknownAnnouncer = setAnnouncement (pointEbHash announcement) (encodeEndorserBlockSize eb) (firstLeiosBlock 3)
+  certRb =
+    setLeiosCert
+      (certOf (toRankingBlockHash (Proxy @LeiosTestBlock) (blockHash announcer)) [0, 1, 2])
+      (successorLeiosBlock announcer)
+
+  announcement = MkLeiosPoint (blockSlot (firstLeiosBlock 1)) (UnsafeHash (numbered 1))
+  tx = BS.replicate 10 1
+  eb = endorserBlockFromTxBytes (NE.singleton tx)
+  storedEb =
+    MkSerialisedEndorserBlock
+      { serialisedEndorsement = Serialised mempty
+      , serialisedTransactions = [MkLeiosTx tx]
+      }
+
+  -- A lookup that has this endorser block at 'announcement', and no other.
+  resolveTo found requested = pure $ if requested == announcement then Just found else Nothing
+  -- A lookup the test does not expect to be called.
+  noResolver _ = throwIO $ userError "the lookup was called"
+
+  -- The block as the ChainDB stores it.
+  encode = Serialised . CBOR.toLazyByteString . encodeDisk LeiosTestCodecConfig
+  -- Bytes that are not a block.
+  notBytes = Serialised (BL.fromStrict (BS8.pack "not a block"))
+
+-- | That the action throws 'ExnCertRbWithoutEbTxs' with a reason the predicate
+-- accepts.
+expectReason :: (CertRbWithoutEbTxsReason -> Bool) -> IO a -> IO ()
+expectReason isExpected action =
+  try @(ExnCertRbWithoutEbTxs LeiosTestBlock) action >>= \case
+    Left e
+      | isExpected (certRbReason e) -> pure ()
+      | otherwise -> assertFailure $ "unexpected reason: " <> show (certRbReason e)
+    Right _ -> assertFailure "expected ExnCertRbWithoutEbTxs"

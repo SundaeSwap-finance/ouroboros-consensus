@@ -69,6 +69,7 @@ module Test.Consensus.Leios.TestBlock
 
     -- * Node configuration
   , BlockConfig (..)
+  , CodecConfig (..)
   , singleNodeLeiosTestConfig
   ) where
 

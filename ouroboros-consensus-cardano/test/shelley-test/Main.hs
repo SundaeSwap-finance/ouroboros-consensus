@@ -7,6 +7,7 @@ import qualified Test.Consensus.Shelley.GenBlockTx (tests)
 import qualified Test.Consensus.Shelley.Golden (tests)
 import qualified Test.Consensus.Shelley.Integrity (tests)
 import qualified Test.Consensus.Shelley.LedgerTables (tests)
+import qualified Test.Consensus.Shelley.Leios (tests)
 import qualified Test.Consensus.Shelley.LocalTxMonitorTx (tests)
 import qualified Test.Consensus.Shelley.Serialisation (tests)
 import qualified Test.Consensus.Shelley.SupportedNetworkProtocolVersion (tests)
@@ -30,6 +31,7 @@ tests =
     , Test.Consensus.Shelley.GenBlockTx.tests
     , Test.Consensus.Shelley.Golden.tests
     , Test.Consensus.Shelley.Integrity.tests
+    , Test.Consensus.Shelley.Leios.tests
     , Test.Consensus.Shelley.LedgerTables.tests
     , Test.Consensus.Shelley.LocalTxMonitorTx.tests
     , Test.Consensus.Shelley.Serialisation.tests
