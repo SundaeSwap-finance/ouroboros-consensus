@@ -167,10 +167,6 @@ inlineCertifiedEbTxs bcfg ccfg getHeaderAt lookupEb prev hdr stored
       prevHdr <- withOrigin (pure Nothing) getHeaderAt (pointToWithOriginRealPoint prev)
       announced <- maybe (failWith NoAnnouncement) pure (announcedEb bcfg =<< prevHdr)
       blk <- either (failWith . Undecodable) pure (decodeStored stored)
-      -- TODO: the LeiosDB uses only the slot to pick where to look for the EB.
-      -- If the node switches forks just before this lookup, it can look in the
-      -- wrong place, not find the EB, and disconnect the client with
-      -- 'EbNotFound'. Fix: make the LeiosDB also check the volatile part.
       eb <- lookupEb announced >>= maybe (failWith (EbNotFound announced)) pure
       certRb <- either (failWith . EbTxsNotInlined) pure (inlineEndorserBlockTxs eb blk)
       pure . Serialised . CBOR.toLazyByteString $ encodeDisk ccfg certRb
@@ -215,8 +211,7 @@ data CertRbWithoutEbTxsReason
   = -- | The block before the CertRB announced no endorser block, or its header
     -- was not found.
     NoAnnouncement
-  | -- | The endorser block the CertRB certifies was not found. See the TODO in
-    -- 'inlineCertifiedEbTxs'.
+  | -- | The endorser block the CertRB certifies was not found.
     EbNotFound !LeiosPoint
   | -- | The stored CertRB does not decode.
     Undecodable !DecoderError
