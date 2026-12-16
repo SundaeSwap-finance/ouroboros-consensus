@@ -222,7 +222,7 @@ data CertRbWithoutEbTxsReason
     Undecodable !DecoderError
   | -- | The endorser block's transactions could not be added to the CertRB
     -- ('inlineEndorserBlockTxs' failed).
-    EbTxsNotInlined !DecoderError
+    EbTxsNotInlined !InlineEndorserBlockTxsError
   deriving (Show, Eq)
 
 -- | A chain sync server.
