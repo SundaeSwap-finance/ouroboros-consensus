@@ -36,8 +36,8 @@ import Ouroboros.Consensus.Cardano.Block
 import Ouroboros.Consensus.Cardano.Node ()
 import Ouroboros.Consensus.Leios.Types (LeiosPoint (..), LeiosTx (..), SerialisedEndorserBlock (..))
 import Ouroboros.Consensus.MiniProtocol.ChainSync.Server
-  ( CertRbWithoutEbTxs (..)
-  , CertRbWithoutEbTxsReason (..)
+  ( CertRbWithoutEbTxsReason (..)
+  , ExnCertRbWithoutEbTxs (..)
   , inlineCertifiedEbTxs
   )
 import Ouroboros.Consensus.Node.NetworkProtocolVersion
@@ -308,15 +308,15 @@ noResolver _ = throwIO $ userError "the lookup was called"
 notBytes :: Serialised StandardDijkstraBlock
 notBytes = Serialised (Lazy.fromStrict (BS8.pack "not a block"))
 
--- | That the action throws 'CertRbWithoutEbTxs' with a reason the predicate
+-- | That the action throws 'ExnCertRbWithoutEbTxs' with a reason the predicate
 -- accepts.
 expectReason :: (CertRbWithoutEbTxsReason -> Bool) -> IO a -> IO ()
 expectReason isExpected action =
-  try @(CertRbWithoutEbTxs StandardDijkstraBlock) action >>= \case
+  try @(ExnCertRbWithoutEbTxs StandardDijkstraBlock) action >>= \case
     Left e
       | isExpected (certRbReason e) -> pure ()
       | otherwise -> assertFailure $ "unexpected reason: " <> show (certRbReason e)
-    Right _ -> assertFailure "expected CertRbWithoutEbTxs"
+    Right _ -> assertFailure "expected ExnCertRbWithoutEbTxs"
 
 {-------------------------------------------------------------------------------
   Helpers
