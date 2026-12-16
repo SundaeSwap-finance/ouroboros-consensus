@@ -155,7 +155,7 @@ test_ebTxsNotInlined :: IO ()
 test_ebTxsNotInlined = do
   let certRb = fixed genDijkstraCertRb
       eb = (serialisedEb []){serialisedTransactions = [MkLeiosTx (BS8.pack "not a tx")]}
-  expectReason (\case EbTxsNotInlined{} -> True; _ -> False) $
+  expectReason (\case EbTxsNotInlined UndecodableEndorserBlockTxs{} -> True; _ -> False) $
     send (resolveTo eb) (blockPoint announcer) certRb (encode codecConfig certRb)
 
 -- | What a client gets when the server sends it a CertRB: the same hash and

@@ -344,6 +344,7 @@ instance BlockSupportsLeios ByronBlock where
   ledgerAnnouncedLeiosPoint = defaultLedgerAnnouncedLeiosPoint
   applyEndorserBlock = defaultApplyEndorserBlock
   validateEndorserBlock = defaultValidateEndorserBlock
+  inlineEndorserBlockTxs = defaultInlineEndorserBlockTxs
 
 instance BlockSupportsSanityCheck ByronBlock where
   configAllSecurityParams =
