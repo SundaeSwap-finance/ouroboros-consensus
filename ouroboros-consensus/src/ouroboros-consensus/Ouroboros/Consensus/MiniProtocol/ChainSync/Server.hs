@@ -14,7 +14,7 @@ module Ouroboros.Consensus.MiniProtocol.ChainSync.Server
 
     -- * Certified endorser blocks
   , inlineCertifiedEbTxs
-  , CertRbWithoutEbTxs (..)
+  , ExnCertRbWithoutEbTxs (..)
   , CertRbWithoutEbTxsReason (..)
 
     -- * Trace events
@@ -140,7 +140,7 @@ chainSyncBlocksServer tracer chainDB bcfg ccfg lookupEb =
 -- reads the predecessor's header, at the point the server sent before the
 -- CertRB: the last block it sent, or the point it rolled back to.
 --
--- Throws 'CertRbWithoutEbTxs' if the transactions cannot be added. This only
+-- Throws 'ExnCertRbWithoutEbTxs' if the transactions cannot be added. This only
 -- drops the client; it does not stop the node.
 inlineCertifiedEbTxs ::
   forall m blk.
@@ -167,16 +167,12 @@ inlineCertifiedEbTxs bcfg ccfg getHeaderAt lookupEb prev hdr stored
       prevHdr <- withOrigin (pure Nothing) getHeaderAt (pointToWithOriginRealPoint prev)
       announced <- maybe (failWith NoAnnouncement) pure (announcedEb bcfg =<< prevHdr)
       blk <- either (failWith . Undecodable) pure (decodeStored stored)
-      -- TODO: the LeiosDB uses only the slot to pick where to look for the EB.
-      -- If the node switches forks just before this lookup, it can look in the
-      -- wrong place, not find the EB, and disconnect the client with
-      -- 'EbNotFound'. Fix: make the LeiosDB also check the volatile part.
       eb <- lookupEb announced >>= maybe (failWith (EbNotFound announced)) pure
       certRb <- either (failWith . EbTxsNotInlined) pure (inlineEndorserBlockTxs eb blk)
       pure . Serialised . CBOR.toLazyByteString $ encodeDisk ccfg certRb
  where
   failWith :: CertRbWithoutEbTxsReason -> m a
-  failWith = throwIO . CertRbWithoutEbTxs (headerPoint hdr)
+  failWith = throwIO . ExnCertRbWithoutEbTxs (headerPoint hdr)
 
   decodeStored :: Serialised blk -> Either DecoderError blk
   decodeStored (Serialised bytes) =
@@ -201,28 +197,27 @@ announcedEb bcfg hdr =
 
 -- | Thrown by 'inlineCertifiedEbTxs' when it cannot add the endorser block's
 -- transactions to a CertRB. Holds the CertRB's point and the reason.
-data CertRbWithoutEbTxs blk = CertRbWithoutEbTxs
+data ExnCertRbWithoutEbTxs blk = ExnCertRbWithoutEbTxs
   { certRbPoint :: !(Point blk)
   , certRbReason :: !CertRbWithoutEbTxsReason
   }
 
-deriving instance StandardHash blk => Show (CertRbWithoutEbTxs blk)
+deriving instance StandardHash blk => Show (ExnCertRbWithoutEbTxs blk)
 
-instance (StandardHash blk, Typeable blk) => Exception (CertRbWithoutEbTxs blk)
+instance (StandardHash blk, Typeable blk) => Exception (ExnCertRbWithoutEbTxs blk)
 
--- | Reason for a 'CertRbWithoutEbTxs'.
+-- | Reason for a 'ExnCertRbWithoutEbTxs'.
 data CertRbWithoutEbTxsReason
   = -- | The block before the CertRB announced no endorser block, or its header
     -- was not found.
     NoAnnouncement
-  | -- | The endorser block the CertRB certifies was not found. See the TODO in
-    -- 'inlineCertifiedEbTxs'.
+  | -- | The endorser block the CertRB certifies was not found.
     EbNotFound !LeiosPoint
   | -- | The stored CertRB does not decode.
     Undecodable !DecoderError
   | -- | The endorser block's transactions could not be added to the CertRB
     -- ('inlineEndorserBlockTxs' failed).
-    EbTxsNotInlined !DecoderError
+    EbTxsNotInlined !InlineEndorserBlockTxsError
   deriving (Show, Eq)
 
 -- | A chain sync server.

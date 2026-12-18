@@ -37,6 +37,7 @@ import qualified Cardano.Ledger.Shelley.LedgerState as SL
 import qualified Cardano.Ledger.State as SL
 import Cardano.Protocol.Crypto (StandardCrypto)
 import qualified Cardano.Protocol.Leios.BlockHeader as Leios
+import Data.Bifunctor (first)
 import qualified Data.ByteString.Lazy as Lazy
 import Data.Foldable (toList)
 import qualified Data.IntMap.Strict as IntMap
@@ -103,8 +104,9 @@ instance ShelleyCompatible proto era => BlockSupportsLeios (ShelleyBlock proto e
   -- Only an era with a 'LeiosEraDict' has endorser blocks.
   inlineEndorserBlockTxs serialised blk =
     case getLeiosEraDict (Proxy @era) of
-      Nothing -> Left $ DecoderErrorCustom "EndorserBlock" "an era without Leios"
-      Just LeiosEraDict -> inlineEraEndorserBlockTxs serialised blk
+      Nothing -> Left NotSupportedInlineEndorserBlockTxs
+      Just LeiosEraDict ->
+        first UndecodableEndorserBlockTxs $ inlineEraEndorserBlockTxs serialised blk
 
 -- | 'inlineEndorserBlockTxs' in an era with endorser blocks.
 inlineEraEndorserBlockTxs ::

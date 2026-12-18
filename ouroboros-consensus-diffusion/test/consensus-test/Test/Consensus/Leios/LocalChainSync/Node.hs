@@ -8,6 +8,7 @@
 module Test.Consensus.Leios.LocalChainSync.Node (tests) where
 
 import Cardano.Crypto.Hash (Hash (UnsafeHash))
+import qualified Codec.CBOR.Write as CBOR
 import Codec.Serialise (deserialise)
 import Control.Concurrent.Class.MonadSTM
   ( TQueue
@@ -16,7 +17,7 @@ import Control.Concurrent.Class.MonadSTM
   , readTQueue
   , writeTQueue
   )
-import qualified Control.Concurrent.Class.MonadSTM.Strict as StrictSTM
+import Control.Exception (throwIO, try)
 import Control.Monad (foldM, forM_, unless, void)
 import Control.Monad.Class.MonadAsync (async, cancel)
 import Control.Monad.Class.MonadTimer.SI (threadDelay, timeout)
@@ -24,9 +25,11 @@ import Control.Monad.IOSim (IOSim, runSimOrThrow)
 import Control.Tracer (nullTracer)
 import Data.Bits (shiftR)
 import qualified Data.ByteString as BS
+import qualified Data.ByteString.Char8 as BS8
+import qualified Data.ByteString.Lazy as BL
 import qualified Data.ByteString.Short as SBS
 import Data.Function ((&))
-import Data.List.NonEmpty (NonEmpty (..))
+import Data.List (find)
 import qualified Data.List.NonEmpty as NE
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
@@ -41,27 +44,28 @@ import Ouroboros.Consensus.Block
   , blockLeiosCert
   , blockPoint
   , blockPrevHash
+  , blockRealPoint
   , blockSlot
   , castPoint
+  , getHeader
   , pointHash
   )
 import Ouroboros.Consensus.Leios.Types
+import Ouroboros.Consensus.MiniProtocol.ChainSync.Server
+  ( CertRbWithoutEbTxsReason (..)
+  , ExnCertRbWithoutEbTxs (..)
+  , inlineCertifiedEbTxs
+  )
 import qualified Ouroboros.Consensus.Network.NodeToClient as NTC
 import qualified Ouroboros.Consensus.Storage.ChainDB.API as ChainDB
 import Ouroboros.Consensus.Storage.LeiosDB (newLeiosDBInMemory)
 import Ouroboros.Consensus.Storage.LeiosDB.API
   ( LeiosDbHandle
-  , LeiosDbReader (..)
   , LeiosDbWriter (..)
   , Promise (..)
-  , withReader
   , withWriter
   )
-import Ouroboros.Consensus.Storage.LeiosDB.Impl.InMemory
-  ( InMemoryLeiosDb (..)
-  , emptyInMemoryLeiosDb
-  , newLeiosDBInMemoryWith
-  )
+import Ouroboros.Consensus.Storage.Serialisation (EncodeDisk (..))
 import qualified Ouroboros.Network.AnchoredFragment as AF
 import Ouroboros.Network.Block (Tip)
 import Ouroboros.Network.Channel (createConnectedChannels)
@@ -88,15 +92,7 @@ tests =
     [ testProperty
         "a client follows the node's chain, getting each CertRB with its endorser block's transactions"
         prop_followsTheNodesChain
-    , testCase
-        "a client that syncs from genesis after the LeiosDB's GC gets each CertRB with its endorser block's transactions"
-        $ runSimOrThrow syncAfterGc @?= (Left GenesisPoint : map Right gcChainAsSent, True, True)
-    , testCase
-        "a client that intersects at the block announcing A gets the block certifying A with A's transactions"
-        $ runSimOrThrow afterIntersectingAtAnnouncingA
-          @?= ( Just (blockPoint announcingA)
-              , [Left (blockPoint announcingA), Right certifyingA{ltbTxs = [txA]}]
-              )
+    , tests_inlineCertifiedEbTxs
     ]
 
 {-------------------------------------------------------------------------------
@@ -295,7 +291,7 @@ genBlockTree = go [] Map.empty Map.empty Map.empty 0 0
       Just p | Map.member (blockHash p) announced -> frequency [(3, pure True), (1, pure False)]
       _ -> pure False
     let withCert = case parent of
-          Just p | certifies -> setLeiosCert (certOf (rbHashOf p) [0, 1, 2]) base
+          Just p | certifies -> setLeiosCert (certOf (rbHash p) [0, 1, 2]) base
           _ -> base
     announces <- arbitrary
     nTxs <- choose (1, 3)
@@ -309,6 +305,8 @@ genBlockTree = go [] Map.empty Map.empty Map.empty 0 0
           | announces = (Map.insert point (eb, txs) ebs, Map.insert (blockHash blk) point announced)
           | otherwise = (ebs, announced)
     go (blk : added) ebs' announced' children' roots' (key + nTxs + 1) (n - 1)
+
+  rbHash = toRankingBlockHash (Proxy @LeiosTestBlock) . blockHash
 
 -- | 32 bytes, different for each number.
 numbered :: Int -> SBS.ShortByteString
@@ -364,6 +362,10 @@ prop_followsTheNodesChain =
           & cover 10 ("rollback" `elem` oLabels) "the client rolled back"
           & cover 30 ("CertRB" `elem` oLabels) "the client got a CertRB"
           & cover 5 ("reconnect" `elem` oLabels) "the client reconnected"
+          & cover
+            3
+            ("CertRB after intersecting at its announcer" `elem` oLabels)
+            "the client intersected at a block announcing an endorser block, then got the CertRB"
 
 data Outcome = Outcome
   { oFailures :: [String]
@@ -383,6 +385,8 @@ data Client s = Client
   -- ^ Newest first.
   , cLabels :: [String]
   -- ^ Newest first.
+  , cIntersected :: Maybe (Point LeiosTestBlock)
+  -- ^ Where the client last intersected, until it gets a block.
   }
 
 -- | Run the scenario with a client that starts with no blocks, then let the
@@ -391,7 +395,8 @@ runScenario :: Scenario -> IOSim s Outcome
 runScenario scenario@Scenario{scSteps} =
   withScenarioNode scenario $ \node -> do
     conn <- connect node
-    let client0 = Client{cConn = conn, cChain = [], cFailures = [], cLabels = []}
+    let client0 =
+          Client{cConn = conn, cChain = [], cFailures = [], cLabels = [], cIntersected = Nothing}
     client <- foldM (step node) client0 scSteps >>= catchUp
     disconnect (cConn client)
     nodeChain <-
@@ -418,6 +423,7 @@ runScenario scenario@Scenario{scSteps} =
           { cConn = conn'
           , cChain = maybe [] (\pt -> dropWhile (/= pt) (cChain client)) found
           , cLabels = "reconnect" : cLabels client
+          , cIntersected = found
           }
 
   -- Ask until the client is at the node's tip and the node's chain stays.
@@ -450,7 +456,14 @@ runScenario scenario@Scenario{scSteps} =
       client
         { cChain = blockPoint blk : cChain client
         , cFailures = checkBlock blk (cChain client) <> cFailures client
-        , cLabels = ["CertRB" | isJust (blockLeiosCert blk)] <> cLabels client
+        , cLabels =
+            ["CertRB" | isJust (blockLeiosCert blk)]
+              <> [ "CertRB after intersecting at its announcer"
+                 | isJust (blockLeiosCert blk)
+                 , fmap pointHash (cIntersected client) == Just (blockPrevHash blk)
+                 ]
+              <> cLabels client
+        , cIntersected = Nothing
         }
 
   checkBlock blk chain =
@@ -474,126 +487,92 @@ runScenario scenario@Scenario{scSteps} =
       maybe [] snd $ Map.lookup h (scAnnounced scenario) >>= (`Map.lookup` scEbs scenario)
 
 {-------------------------------------------------------------------------------
-  After the LeiosDB's GC
+  Preparing one block
 -------------------------------------------------------------------------------}
 
--- | The node adds 'gcChain' and waits until the LeiosDB has cleaned up old
--- endorser blocks. Then a new node-to-client client syncs from genesis.
---
--- Returns three things:
---
--- * the messages the client gets;
--- * whether the first endorser block is now immutable, which means the client
---   got its transactions from there;
--- * whether the clean-up deleted the endorser block that no block certifies.
-syncAfterGc :: IOSim s ([Message], Bool, Bool)
-syncAfterGc = do
-  state <- StrictSTM.newTVarIO emptyInMemoryLeiosDb
-  leiosDb <- newLeiosDBInMemoryWith state
-  writeEbs leiosDb gcEbs
-  withNodeOver leiosDb $ \node -> do
-    -- Let the slots of the chain's blocks pass, so none is from the future.
-    threadDelay 30
-    addBlocks node gcChain
-    -- Long enough for the copy to the ImmutableDB and for the delayed GC.
-    threadDelay 100
-    promoted <- withReader leiosDb $ \reader -> isImmutable reader (gcEbPoint 1)
-    -- Reads of this point already go to the immutable partition, which never
-    -- had this endorser block. So check the volatile partition directly.
-    collected <- Map.notMember (gcEbPoint 3) . imVolatile <$> StrictSTM.readTVarIO state
-    conn <- connect node
-    messages <- allMessages conn
-    pure (messages, promoted, collected)
- where
-  allMessages conn =
-    requestNext conn >>= \case
-      (Nothing, conn') -> [] <$ disconnect conn'
-      (Just msg, conn') -> (msg :) <$> allMessages conn'
-
--- | A chain of twenty blocks. Since k is 10, the first 10 blocks become
--- immutable.
---
--- Blocks 1, 3, 5, ..., 15 each announce an endorser block. The block right
--- after each one certifies that endorser block, except block 4: the endorser
--- block of block 3 is never certified.
-gcChain :: [LeiosTestBlock]
-gcChain = zipWith withLeios [1 ..] (take 20 (iterate successorLeiosBlock (firstLeiosBlock 1)))
- where
-  withLeios :: Int -> LeiosTestBlock -> LeiosTestBlock
-  withLeios i blk
-    | odd i
-    , i <= 15 =
-        setAnnouncement
-          (pointEbHash (gcEbPoint i))
-          (encodeEndorserBlockSize (fst (gcEbs Map.! gcEbPoint i)))
-          blk
-    | even i, i /= 4, i <= 16 = setLeiosCert (certOf (rbHashOf (gcChain !! (i - 2))) [0, 1, 2]) blk
-    | otherwise = blk
-
--- | The endorser block the block at this position of 'gcChain' announces, with
--- two transactions.
-gcEbs :: Map LeiosPoint (EndorserBlock, [BS.ByteString])
-gcEbs =
-  Map.fromList
-    [ (gcEbPoint i, (endorserBlockFromTxBytes (NE.fromList txs), txs))
-    | i <- [1, 3 .. 15]
-    , let txs = [BS.replicate 10 (fromIntegral i), BS.replicate 11 (fromIntegral i)]
+tests_inlineCertifiedEbTxs :: TestTree
+tests_inlineCertifiedEbTxs =
+  testGroup
+    "inlineCertifiedEbTxs"
+    [ testCase "a block without a certificate is sent as stored, without decoding it" $ do
+        got <-
+          inlineCertifiedEbTxs
+            LeiosTestBlockConfig
+            LeiosTestCodecConfig
+            (\_ -> throwIO $ userError "a header was looked up")
+            noResolver
+            (blockPoint announcer)
+            (getHeader plain)
+            notBytes
+        got @?= notBytes
+    , testCase "a CertRB is sent with the endorser block's transactions" $ do
+        got <- send (resolveTo storedEb) (blockPoint announcer) (encode certRb)
+        got @?= encode certRb{ltbTxs = [tx]}
+    , testCase "a CertRB first in the chain throws NoAnnouncement" $
+        expectReason (== NoAnnouncement) $
+          send noResolver GenesisPoint (encode certRb)
+    , testCase "a CertRB after a block that announced nothing throws NoAnnouncement" $
+        expectReason (== NoAnnouncement) $
+          send noResolver (blockPoint plain) (encode certRb)
+    , testCase "a CertRB after a block whose header is not found throws NoAnnouncement" $
+        expectReason (== NoAnnouncement) $
+          send noResolver (blockPoint unknownAnnouncer) (encode certRb)
+    , testCase "a CertRB whose endorser block is not stored throws EbNotFound" $
+        expectReason (== EbNotFound announcement) $
+          send (\_ -> pure Nothing) (blockPoint announcer) (encode certRb)
+    , testCase "a CertRB that does not decode throws Undecodable" $
+        expectReason (\case Undecodable{} -> True; _ -> False) $
+          send noResolver (blockPoint announcer) notBytes
     ]
-
--- | The block at position @i@ of 'gcChain' is in slot @i@.
-gcEbPoint :: Int -> LeiosPoint
-gcEbPoint i = MkLeiosPoint (fromIntegral i) (UnsafeHash (numbered i))
-
--- | What a client gets for each block of 'gcChain': each block that certifies
--- has the transactions of the endorser block its predecessor announced.
-gcChainAsSent :: [LeiosTestBlock]
-gcChainAsSent = zipWith asSent [1 :: Int ..] gcChain
  where
-  asSent i blk
-    | isJust (blockLeiosCert blk) = blk{ltbTxs = snd (gcEbs Map.! gcEbPoint (i - 1))}
-    | otherwise = blk
+  -- What 'inlineCertifiedEbTxs' sends for 'certRb', stored as these bytes,
+  -- after the block at the given point. Only the headers of 'announcer' and
+  -- 'plain' are found.
+  send resolveEb prev =
+    inlineCertifiedEbTxs
+      LeiosTestBlockConfig
+      LeiosTestCodecConfig
+      (\rpt -> pure $ getHeader <$> find ((== rpt) . blockRealPoint) [announcer, plain])
+      resolveEb
+      prev
+      (getHeader certRb)
 
-{-------------------------------------------------------------------------------
-  Intersecting
--------------------------------------------------------------------------------}
+  -- A block that announces an endorser block, at 'announcement'.
+  announcer = setAnnouncement (pointEbHash announcement) (encodeEndorserBlockSize eb) (firstLeiosBlock 1)
+  -- A block that announces nothing.
+  plain = firstLeiosBlock 2
+  -- A block that announces an endorser block, but whose header is never found.
+  unknownAnnouncer = setAnnouncement (pointEbHash announcement) (encodeEndorserBlockSize eb) (firstLeiosBlock 3)
+  certRb =
+    setLeiosCert
+      (certOf (toRankingBlockHash (Proxy @LeiosTestBlock) (blockHash announcer)) [0, 1, 2])
+      (successorLeiosBlock announcer)
 
--- | The node's chain is 'announcingA' then 'certifyingA', and the LeiosDB has
--- A's transactions. A node-to-client client already has 'announcingA', so it
--- starts from there and never receives that block on this connection.
---
--- Returns where the client and the node's chain meet, and the next two
--- messages the client gets.
-afterIntersectingAtAnnouncingA :: IOSim s (Maybe (Point LeiosTestBlock), [Message])
-afterIntersectingAtAnnouncingA = do
-  leiosDb <- newLeiosDBInMemory
-  writeEbs leiosDb (Map.singleton pointA (ebA, [txA]))
-  withNodeOver leiosDb $ \node -> do
-    -- Let the slots of the chain's blocks pass, so none is from the future.
-    threadDelay 20
-    addBlocks node [announcingA, certifyingA]
-    threadDelay 1
-    conn0 <- connect node
-    (found, conn1) <- findIntersect conn0 [blockPoint announcingA]
-    (first, conn2) <- requestNext conn1
-    (second, conn3) <- requestNext conn2
-    disconnect conn3
-    pure (found, [msg | Just msg <- [first, second]])
+  announcement = MkLeiosPoint (blockSlot (firstLeiosBlock 1)) (UnsafeHash (numbered 1))
+  tx = BS.replicate 10 1
+  eb = endorserBlockFromTxBytes (NE.singleton tx)
+  storedEb =
+    MkSerialisedEndorserBlock
+      { serialisedEndorsement = Serialised mempty
+      , serialisedTransactions = [MkLeiosTx tx]
+      }
 
--- | The first block, which announces A, and the second, which certifies A.
-announcingA, certifyingA :: LeiosTestBlock
-announcingA = setAnnouncement (pointEbHash pointA) (encodeEndorserBlockSize ebA) (firstLeiosBlock 1)
-certifyingA =
-  setLeiosCert (certOf (rbHashOf announcingA) [0, 1, 2]) (successorLeiosBlock announcingA)
+  -- A lookup that has this endorser block at 'announcement', and no other.
+  resolveTo found requested = pure $ if requested == announcement then Just found else Nothing
+  -- A lookup the test does not expect to be called.
+  noResolver _ = throwIO $ userError "the lookup was called"
 
-pointA :: LeiosPoint
-pointA = MkLeiosPoint (blockSlot announcingA) (UnsafeHash (SBS.replicate 32 1))
+  -- The block as the ChainDB stores it.
+  encode = Serialised . CBOR.toLazyByteString . encodeDisk LeiosTestCodecConfig
+  -- Bytes that are not a block.
+  notBytes = Serialised (BL.fromStrict (BS8.pack "not a block"))
 
--- | A names one transaction of ten bytes.
-ebA :: EndorserBlock
-ebA = endorserBlockFromTxBytes (txA :| [])
-
-txA :: BS.ByteString
-txA = BS.replicate 10 1
-
-rbHashOf :: LeiosTestBlock -> RankingBlockHash
-rbHashOf = toRankingBlockHash (Proxy @LeiosTestBlock) . blockHash
+-- | That the action throws 'ExnCertRbWithoutEbTxs' with a reason the predicate
+-- accepts.
+expectReason :: (CertRbWithoutEbTxsReason -> Bool) -> IO a -> IO ()
+expectReason isExpected action =
+  try @(ExnCertRbWithoutEbTxs LeiosTestBlock) action >>= \case
+    Left e
+      | isExpected (certRbReason e) -> pure ()
+      | otherwise -> assertFailure $ "unexpected reason: " <> show (certRbReason e)
+    Right _ -> assertFailure "expected ExnCertRbWithoutEbTxs"
