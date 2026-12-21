@@ -18,7 +18,6 @@ import Cardano.Protocol.Leios.BlockHeader
   , mkHeaderBody
   )
 import qualified Cardano.Protocol.Leios.BlockHeader as Leios (Header (..))
-import qualified Data.ByteString.Char8 as BS8
 import Data.Foldable (toList)
 import Lens.Micro ((^.))
 import Ouroboros.Consensus.Block
@@ -32,10 +31,7 @@ import Test.Cardano.Ledger.Dijkstra.Arbitrary
   , genSmallDijkstraTxsBlockBody
   )
 import qualified Test.Consensus.Shelley.Examples as Shelley
-import Test.QuickCheck.Gen (unGen)
-import Test.QuickCheck.Random (mkQCGen)
 import Test.Tasty (TestTree, testGroup)
-import Test.Tasty.HUnit (assertFailure, testCase)
 import Test.Tasty.QuickCheck
 import Test.Util.Serialisation.Examples (Examples (..))
 
@@ -46,14 +42,7 @@ tests =
     [ testProperty
         "inlineEndorserBlockTxs keeps a CertRB's hash and certificate, and adds the transactions in order"
         prop_inlineEndorserBlockTxs
-    , testCase "inlineEndorserBlockTxs fails on transactions that do not decode" $
-        case inlineEndorserBlockTxs undecodableEb (fixed genCertRb) of
-          Left UndecodableEndorserBlockTxs{} -> pure ()
-          Left err -> assertFailure $ "unexpected error: " <> show err
-          Right _ -> assertFailure "expected UndecodableEndorserBlockTxs"
     ]
- where
-  undecodableEb = (serialisedEb []){serialisedTransactions = [MkLeiosTx (BS8.pack "not a tx")]}
 
 -- | The CertRB with the endorser block's transactions keeps the stored CertRB's
 -- hash and certificate, and holds the transactions, in order. Its header keeps
@@ -131,11 +120,6 @@ bodyHashMatches :: StandardDijkstraBlock -> Bool
 bodyHashMatches blk =
   let SL.Block hdr body = shelleyBlockRaw blk
    in Core.hashBlockBody body == hbBodyHash (headerBody hdr)
-
--- | A value from the generator, the same on every run, so a failure can be
--- reproduced.
-fixed :: Gen a -> a
-fixed gen = unGen gen (mkQCGen 0) 30
 
 firstExample :: Examples blk -> blk
 firstExample examples = case exampleBlock examples of

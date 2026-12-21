@@ -38,7 +38,6 @@ import Ouroboros.Consensus.Block
   ( ChainHash (..)
   , HeaderHash
   , Point (..)
-  , Proxy (..)
   , WithOrigin (..)
   , blockHash
   , blockLeiosCert
@@ -291,7 +290,7 @@ genBlockTree = go [] Map.empty Map.empty Map.empty 0 0
       Just p | Map.member (blockHash p) announced -> frequency [(3, pure True), (1, pure False)]
       _ -> pure False
     let withCert = case parent of
-          Just p | certifies -> setLeiosCert (certOf (rbHash p) [0, 1, 2]) base
+          Just p | certifies -> setLeiosCert (certOf (rankingBlockHashOf p) [0, 1, 2]) base
           _ -> base
     announces <- arbitrary
     nTxs <- choose (1, 3)
@@ -305,8 +304,6 @@ genBlockTree = go [] Map.empty Map.empty Map.empty 0 0
           | announces = (Map.insert point (eb, txs) ebs, Map.insert (blockHash blk) point announced)
           | otherwise = (ebs, announced)
     go (blk : added) ebs' announced' children' roots' (key + nTxs + 1) (n - 1)
-
-  rbHash = toRankingBlockHash (Proxy @LeiosTestBlock) . blockHash
 
 -- | 32 bytes, different for each number.
 numbered :: Int -> SBS.ShortByteString
@@ -543,10 +540,7 @@ tests_inlineCertifiedEbTxs =
   plain = firstLeiosBlock 2
   -- A block that announces an endorser block, but whose header is never found.
   unknownAnnouncer = setAnnouncement (pointEbHash announcement) (encodeEndorserBlockSize eb) (firstLeiosBlock 3)
-  certRb =
-    setLeiosCert
-      (certOf (toRankingBlockHash (Proxy @LeiosTestBlock) (blockHash announcer)) [0, 1, 2])
-      (successorLeiosBlock announcer)
+  certRb = setLeiosCert (certOf (rankingBlockHashOf announcer) [0, 1, 2]) (successorLeiosBlock announcer)
 
   announcement = MkLeiosPoint (blockSlot (firstLeiosBlock 1)) (UnsafeHash (numbered 1))
   tx = BS.replicate 10 1

@@ -41,6 +41,7 @@ module Test.Consensus.Leios.TestBlock
     -- * Building chains
   , firstLeiosBlock
   , forkLeiosBlock
+  , rankingBlockHashOf
   , setAnnouncement
   , setCounterBelowImmTips
   , setInvalid
@@ -154,11 +155,13 @@ import Ouroboros.Consensus.Leios.Types
   , EndorserBlockHash
   , LeiosPoint (..)
   , LeiosTx (..)
+  , RankingBlockHash
   , SerialisedEndorserBlock (..)
   , decodeLeiosPoint
   , deserialiseEndorserBlock
   , encodeLeiosPoint
   , endorserBlockReferences
+  , toRankingBlockHash
   )
 import Ouroboros.Consensus.Node.InitStorage (NodeInitStorage (..))
 import Ouroboros.Consensus.Node.NetworkProtocolVersion
@@ -360,6 +363,10 @@ setSlot slot = onHeader $ \hdr -> hdr{lthSlot = slot}
 
 setIssuer :: Word64 -> LeiosTestBlock -> LeiosTestBlock
 setIssuer issuer = onHeader $ \hdr -> hdr{lthIssuer = issuer}
+
+-- | The hash a certificate names for this block.
+rankingBlockHashOf :: LeiosTestBlock -> RankingBlockHash
+rankingBlockHashOf = toRankingBlockHash (Proxy @LeiosTestBlock) . blockHash
 
 -- | Make this block contain the Leios certificate, which certifies the endorser
 -- block its predecessor announced.
