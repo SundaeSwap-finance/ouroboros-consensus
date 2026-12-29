@@ -5,9 +5,11 @@
 module Ouroboros.Consensus.Block.SupportsLeios
   ( ApplyEndorserBlockError (..)
   , BlockSupportsLeios (..)
+  , InlineEndorserBlockTxsError (..)
   , LookupTxCache
   , defaultApplyEndorserBlock
   , defaultBlockLeiosCert
+  , defaultInlineEndorserBlockTxs
   , defaultLedgerAnnouncedLeiosPoint
   , defaultValidateEndorserBlock
   , ValidateEndorserBlockError (..)
@@ -92,12 +94,8 @@ class BlockSupportsLeios blk where
   --
   -- The transactions are decoded in the block's era: an endorser block is
   -- always certified in the era it was announced in.
-  --
-  -- By default this returns 'Left', which suits block types that have no
-  -- endorser blocks.
-  inlineEndorserBlockTxs :: SerialisedEndorserBlock -> blk -> Either DecoderError blk
-  inlineEndorserBlockTxs _serialised _blk =
-    Left $ DecoderErrorCustom "EndorserBlock" "this block type has no endorser blocks"
+  inlineEndorserBlockTxs ::
+    SerialisedEndorserBlock -> blk -> Either InlineEndorserBlockTxsError blk
 
 -- | The sizes of some transactions in each dimension of block capacity.
 --
@@ -166,6 +164,15 @@ data ApplyEndorserBlockError
     NotSupportedApplyEndorserBlock
   deriving (Eq, Show)
 
+-- | Why an endorser block's transactions cannot be put into the block that
+-- certifies it.
+data InlineEndorserBlockTxsError
+  = -- | The endorser block's transactions do not decode.
+    UndecodableEndorserBlockTxs DecoderError
+  | -- | The block type, or the block's era, has no endorser blocks.
+    NotSupportedInlineEndorserBlockTxs
+  deriving (Eq, Show)
+
 -- | Why an endorser block is not one to vote for, as the block type tells.
 data ValidateEndorserBlockError
   = forall e. (Eq e, Show e, Typeable e) => InvalidEndorserBlock e
@@ -211,6 +218,12 @@ defaultApplyEndorserBlock ::
   m (Either ApplyEndorserBlockError (LedgerState blk DiffMK, TxsTotals))
 defaultApplyEndorserBlock _cfg _readTables _serialised _st =
   pure $ Left NotSupportedApplyEndorserBlock
+
+-- | 'inlineEndorserBlockTxs' for a block type without endorser blocks.
+defaultInlineEndorserBlockTxs ::
+  SerialisedEndorserBlock -> blk -> Either InlineEndorserBlockTxsError blk
+defaultInlineEndorserBlockTxs _serialised _blk =
+  Left NotSupportedInlineEndorserBlockTxs
 
 -- | 'validateEndorserBlock' for a block type without endorser blocks.
 defaultValidateEndorserBlock ::

@@ -1,5 +1,3 @@
-{-# LANGUAGE TypeApplications #-}
-
 -- | Tests of how the ChainDB and the LeiosDB interact: which endorser blocks the
 -- ChainDB has the LeiosDB keep, once the blocks that announce and certify them
 -- are immutable, and when ChainSel may select a block certifying one.
@@ -18,7 +16,6 @@ import qualified Data.Map.Strict as Map
 import Data.Maybe (isJust)
 import Ouroboros.Consensus.Block
   ( Point
-  , Proxy (..)
   , SlotNo
   , WithOrigin (..)
   , blockHash
@@ -228,7 +225,7 @@ twoCertifiedChain =
 
 certifyingB :: LeiosTestBlock
 certifyingB =
-  setLeiosCert (certOf (rbHashOf announcingB) [0, 1, 2]) (successorLeiosBlock announcingB)
+  setLeiosCert (certOf (rankingBlockHashOf announcingB) [0, 1, 2]) (successorLeiosBlock announcingB)
 
 -- | 'immutableChain', but announcing A in slot 9 and certifying it in slot 10,
 -- where the ImmutableDB's second chunk starts, as its chunks span ten slots.
@@ -242,7 +239,7 @@ chunkStartChain =
   prefix = take 8 (iterate successorLeiosBlock (firstLeiosBlock 2))
   certifying =
     setLeiosCert
-      (certOf (rbHashOf chunkStartAnnouncingA) [0, 1, 2])
+      (certOf (rankingBlockHashOf chunkStartAnnouncingA) [0, 1, 2])
       (successorLeiosBlock chunkStartAnnouncingA)
 
 -- | The block of 'chunkStartChain' announcing A, in slot 9.
@@ -316,22 +313,19 @@ data WhatOfA
 -- | 'certifyingA', except a minority made its certificate.
 minorityCertifyingA :: LeiosTestBlock
 minorityCertifyingA =
-  setLeiosCert (certOf (rbHashOf announcingA) [0]) (successorLeiosBlock announcingA)
+  setLeiosCert (certOf (rankingBlockHashOf announcingA) [0]) (successorLeiosBlock announcingA)
 
 -- | A sibling of 'certifyingA', making the same claim, with a certificate a
 -- minority made.
 minoritySibling :: LeiosTestBlock
 minoritySibling =
-  setLeiosCert (certOf (rbHashOf announcingA) [0]) (forkLeiosBlock certifyingA)
+  setLeiosCert (certOf (rankingBlockHashOf announcingA) [0]) (forkLeiosBlock certifyingA)
 
 -- | Add 'certifyingA', which establishes its claim, and then 'minoritySibling'.
 addSibling :: NodeUnderTest (IOSim s) -> IOSim s ()
 addSibling node = do
   addBlocks node [announcingA, certifyingA]
   addBlocksAfter node (NotOrigin announcingA) [minoritySibling]
-
-rbHashOf :: LeiosTestBlock -> RankingBlockHash
-rbHashOf = toRankingBlockHash (Proxy @LeiosTestBlock) . blockHash
 
 pointA, pointB :: LeiosPoint
 pointA = MkLeiosPoint (blockSlot announcingA) (UnsafeHash (SBS.replicate 32 1))
@@ -342,7 +336,7 @@ pointB = MkLeiosPoint (blockSlot announcingB) (UnsafeHash (SBS.replicate 32 2))
 announcingA, certifyingA, announcingB :: LeiosTestBlock
 announcingA = setAnnouncement (pointEbHash pointA) (encodeEndorserBlockSize ebA) (firstLeiosBlock 1)
 certifyingA =
-  setLeiosCert (certOf (rbHashOf announcingA) [0, 1, 2]) (successorLeiosBlock announcingA)
+  setLeiosCert (certOf (rankingBlockHashOf announcingA) [0, 1, 2]) (successorLeiosBlock announcingA)
 announcingB =
   setAnnouncement (pointEbHash pointB) (encodeEndorserBlockSize ebB) (successorLeiosBlock certifyingA)
 
